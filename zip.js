@@ -141,16 +141,52 @@ function inflatedRanges(raw, size){
   };
 }
 
+// File-like decompressed archive view. Its slices and streams read bounded
+// ranges, so a ZIP inside a deflated ZIP does not become a giant ArrayBuffer.
+function rangeView(readRange, size, name, start = 0){
+  return {
+    name, size,
+    arrayBuffer: () => readRange(start, start + size),
+    slice(from = 0, to = size) {
+      from = from < 0 ? Math.max(0, size + from) : Math.min(size, from);
+      to = to < 0 ? Math.max(0, size + to) : Math.min(size, to);
+      return rangeView(readRange, Math.max(0, to - from), name, start + from);
+    },
+    stream() {
+      let offset = 0;
+      return new ReadableStream({
+        async pull(controller) {
+          if (offset >= size) { controller.close(); return; }
+          const end = Math.min(size, offset + 65536);
+          const bytes = await readRange(start + offset, start + end);
+          offset = end;
+          controller.enqueue(new Uint8Array(bytes));
+        }
+      });
+    }
+  };
+}
+
+// These are bundled Windows applications, not the patient's image archives.
+const VIEWER_ZIP = /(?:^|[\\/])(?:CDViewer(?:32|64)?|SimpleViewerOrg|SimpleViewerLite)\.zip$/i;
+
 // Returns archive entries with `relativePath` (archive path). Large deflated
 // archives use file-like lazy entries so only one image is inflated at a time.
 // `options.skipName(name)` drops entries by name; `options.sniff(head)`
 // sees the first 132 bytes of a compressed entry and decides whether it
 // is worth inflating (vendor volumes can be close to a gigabyte).
 export async function extractZip(zip, onProgress, options = {}){
+  return extractZipLayer(zip, onProgress, options, 0, '', {entries: 0, nestedBytes: 0});
+}
+
+async function extractZipLayer(zip, onProgress, options, depth, prefix, budget){
+  if (depth > 4) throw new Error('zip: nested archive limit');
   const {count, size, offset} = await findCentralDirectory(zip);
+  budget.entries += count;
+  if (budget.entries > 25000 || size > 16 * 1024 * 1024) throw new Error('zip: nested archive limit');
   const cd = await readBytes(zip, offset, offset + size);
   const entries = parseEntries(cd, count).filter(en =>
-    !en.name.endsWith('/') && !/(^|\/)__MACOSX\//.test(en.name));
+    !/[\\/]$/.test(en.name) && !/(^|[\\/])__MACOSX[\\/]/.test(en.name));
   const nntViewer = entries.some(en => /(?:^|[\\/])nntviewer\.exe$/i.test(en.name) ||
     /\.a\d{3,4}$/i.test(en.name));
   options.onArchiveInfo?.({nntViewer});
@@ -164,21 +200,44 @@ export async function extractZip(zip, onProgress, options = {}){
   const out = [];
   for (let i = 0; i < entries.length; i++) {
     const en = entries[i];
-    if (onProgress && (i % 20 === 0 || i === entries.length - 1)) onProgress(i + 1, entries.length);
-    const base = en.name.slice(en.name.lastIndexOf('/') + 1);
-    if (options.skipName && options.skipName(base)) continue;
+    if (onProgress && (i % 20 === 0 || i === entries.length - 1)) onProgress(i + 1, entries.length, {depth});
+    const path = en.name.replaceAll('\\', '/');
+    const base = path.slice(path.lastIndexOf('/') + 1);
+    const nested = /\.zip$/i.test(base);
+    if (nested && VIEWER_ZIP.test(path)) continue;
+    if (!nested && options.skipName && options.skipName(base)) continue;
     if (en.flags & 1) throw new Error('zip: encrypted');
     const local = await readBytes(zip, en.localOffset, en.localOffset + 30);
     if (local.getUint32(0, true) !== LOCAL_SIG) throw new Error('zip: bad local header');
     const dataStart = en.localOffset + 30 + local.getUint16(26, true) + local.getUint16(28, true);
     const raw = zip.slice(dataStart, dataStart + en.compSize);
+    if (nested) {
+      budget.nestedBytes += en.size;
+      if (budget.nestedBytes > 8 * 1024 * 1024 * 1024) throw new Error('zip: nested archive limit');
+      let archive;
+      if (en.method === 0) {
+        // CT.zip is often stored verbatim in a CD package. Keep only offsets
+        // into the original file; never copy this entire archive into RAM.
+        archive = {name: base, size: en.size,
+          slice: (start = 0, end = en.size) => zip.slice(dataStart + start, dataStart + end)};
+      } else if (en.method === 8) {
+        if (typeof DecompressionStream === 'undefined') throw new Error('zip: no DecompressionStream');
+        archive = rangeView(inflatedRanges(raw, en.size), en.size, base);
+      } else continue;
+      const images = await extractZipLayer(archive, onProgress, options, depth + 1, prefix + path + '/', budget);
+      for (const image of images) out.push(image);
+      continue;
+    }
+    const relativePath = prefix + path;
     let blob;
     if (en.method === 0) {
+      if (options.sniff && !options.sniff(new Uint8Array(await raw.slice(0, 132).arrayBuffer()))) continue;
       if (lazyStored) {
         // On mobile WebKit, wrapping every slice in a File can retain the
         // entire multi-gigabyte archive. Keep only archive offsets instead.
         out.push({
-          name: base, size: en.size, relativePath: en.name,
+          name: base, size: en.size, relativePath,
+          streamSource: zip, streamIndex: dataStart,
           arrayBuffer: () => zip.slice(dataStart, dataStart + en.size).arrayBuffer(),
           slice(start = 0, end = en.size) {
             return zip.slice(dataStart + start, dataStart + end);
@@ -205,7 +264,8 @@ export async function extractZip(zip, onProgress, options = {}){
             new DecompressionStream('deflate-raw'))).arrayBuffer();
         };
         out.push({
-          name: base, size: en.size, relativePath: en.name,
+          name: base, size: en.size, relativePath,
+          streamSource: zip, streamIndex: dataStart,
           arrayBuffer: inflate,
           slice(start = 0, end = en.size) {
             if (start === 0 && end <= head.length) return new Blob([head.subarray(0, end)]);
@@ -219,8 +279,10 @@ export async function extractZip(zip, onProgress, options = {}){
       // unsupported compression (e.g. deflate64, bzip2): skip the entry
       continue;
     }
-    const file = new File([blob], base);
-    try { Object.defineProperty(file, 'relativePath', {value: en.name}); } catch (err) { /* read-only */ }
+    // A stored entry in a compressed nested archive may be a range view,
+    // rather than a native Blob. Materialize only this small image here.
+    const file = new File([blob instanceof Blob ? blob : await blob.arrayBuffer()], base);
+    try { Object.defineProperty(file, 'relativePath', {value: relativePath}); } catch (err) { /* read-only */ }
     out.push(file);
   }
   return out;

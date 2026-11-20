@@ -558,8 +558,8 @@ import {
 } from "dwv";
 import {
   scanDicomFiles, scanNntFiles, readNntFrame, sniffNntImg, isIgnoredFile, sniffDicom, normalizeDicomFile, detectArch, computePanoramic, computeDetailedPanoramic, renderPanoramic
-} from "./pano.js?v=multiframe-1";
-import {isZipFile, extractZip} from "./zip.js?v=multiframe-1";
+} from "./pano.js?v=nested-1";
+import {isZipFile, extractZip} from "./zip.js?v=nested-1";
 import {packVolumeLayers, previewFromVolume, createVolumeViewer} from "./volume3d.js?v=1";
 
 // ---------- DOM refs ----------
@@ -819,8 +819,8 @@ async function loadFiles(fileList){
   for (const zip of zips) {
     setLoading(true, 'Zip açılıyor…');
     try {
-      const inner = await extractZip(zip, (i, n) => {
-        if (token === loadToken) setLoading(true, `Zip açılıyor… ${i}/${n}`);
+      const inner = await extractZip(zip, (i, n, info) => {
+        if (token === loadToken) setLoading(true, `${info?.depth ? 'İç ZIP açılıyor' : 'ZIP açılıyor'}… ${i}/${n}`);
       }, {
         skipName: (name) => isIgnoredFile({name}),
         sniff: (head) => sniffDicom(head) !== null || sniffNntImg(head),
@@ -834,6 +834,8 @@ async function loadFiles(fileList){
       if (token === loadToken) {
         showError(/mobile memory limit/.test(err.message)
           ? 'Bu sıkıştırılmış tomografi telefon belleğine sığmıyor. Bilgisayarda açın veya daha küçük bir DICOM serisi seçin.'
+          : /nested archive limit/.test(err.message)
+            ? 'Bu pakette çok fazla iç içe arşiv var. Görüntülerin bulunduğu CT veya DICOM ZIP’ini doğrudan seçin.'
           : /encrypted/.test(err.message)
             ? `${zip.name} şifreli; önce bilgisayarda açıp çıkan klasörü seçin.`
             : `${zip.name} açılamadı; önce bilgisayarda açıp çıkan klasörü seçin.`);
@@ -1225,11 +1227,12 @@ function setMode(mode, filesOverride){
   const files = filesOverride || (currentSeries && currentSeries.files);
   const nntSlices = mode === 'slices' && currentSeries?.format === 'nnt';
   document.body.classList.toggle('nnt-slices', nntSlices);
-  const mobilePreview = mode === 'slices' && mobileDevice && files &&
-    (files.length > 100 || files.reduce((sum, file) => sum + file.size, 0) > 180 * 1024 * 1024);
-  if (!mobilePreview || mobileSliceFiles !== files) mobileSliceToken++;
-  mobileSliceNav.classList.toggle('show', !!(mobilePreview || nntSlices) && files.length > 1);
-  mobileSliceFiles = mobilePreview && files.length > 1 ? files : null;
+  const singleSlicePreview = mode === 'slices' && files && (mobileDevice || files.length > 1) &&
+    (files.length > 100 || files.reduce((sum, file) => sum + file.size, 0) > 180 * 1024 * 1024 ||
+      files.some(file => !(file instanceof Blob)));
+  if (!singleSlicePreview || mobileSliceFiles !== files) mobileSliceToken++;
+  mobileSliceNav.classList.toggle('show', !!(singleSlicePreview || nntSlices) && files.length > 1);
+  mobileSliceFiles = singleSlicePreview && files.length > 1 ? files : null;
   currentMode = mode;
   document.body.classList.toggle('mode-pano', mode !== 'slices' || nntSlices);
   document.body.classList.toggle('mode-overview', mode === 'overview');
@@ -1270,7 +1273,7 @@ function setMode(mode, filesOverride){
     return;
   }
   if (!files) return;
-  if (mobilePreview) {
+  if (singleSlicePreview) {
     if (files.length === 1) {
       backToDropzone();
       showError('Bu tek dosya telefon belleğine sığmıyor. Bilgisayarda açın.');

@@ -7,7 +7,7 @@ import {DicomParser} from "dwv";
 
 // files that are never DICOM and are shipped next to CBCT exports
 // (Windows viewer, XML context files, macOS metadata)
-const IGNORED_NAME = /(^\.|\.(exe|dll|xml|txt|ini|htm|html|js|css|pdf|jpg|jpeg|png|bmp|inf|ico|json|log|db|zip)$)/i;
+const IGNORED_NAME = /(^\.|\.(exe|dll|xml|txt|ini|htm|html|js|css|pdf|jpg|jpeg|png|bmp|inf|ico|json|log|db|zip|npj|epf|qss)$)/i;
 
 // transfer syntaxes whose pixel data we can read directly
 const NATIVE_TS = new Set([
