@@ -403,8 +403,8 @@
         <button class="btn primary" id="pickFileBtn">📂 Dosya Seç</button>
         <button class="btn" id="pickFolderBtn">🗂️ Klasör Seç</button>
       </div>
-      <div class="formats">Desteklenen: .dcm, .dicom, uzantısız DICOM, NewTom NNTViewer kesitleri, klasörler ve .zip arşivleri</div>
-      <div class="hint">🦷 <b>3D dental tomografi (CBCT)</b> geldiyse dosyaları tek tek değil, <b>klasörün tamamını</b> seçin ya da sürükleyin; panoramik görüntü otomatik oluşturulur. WeTransfer'den inen <b>.zip</b> dosyasını da açmadan doğrudan seçebilirsiniz.</div>
+      <div class="formats">Desteklenen: .dcm, .dicom, uzantısız DICOM, NewTom NNTViewer kesitleri, klasörler, .zip ve .rar arşivleri</div>
+      <div class="hint">🦷 <b>3D dental tomografi (CBCT)</b> geldiyse dosyaları tek tek değil, <b>klasörün tamamını</b> seçin ya da sürükleyin; panoramik görüntü otomatik oluşturulur. WeTransfer'den ya da WhatsApp'tan gelen <b>.zip</b> veya <b>.rar</b> dosyasını da açmadan doğrudan seçebilirsiniz.</div>
       <div class="privacy-note">
         <span class="emoji">🔒</span>
         <span>Bu araç tamamen tarayıcınızın içinde çalışır. Seçtiğiniz dosya hiçbir sunucuya, hiçbir kişiye gönderilmez — sekmeyi kapattığınızda bellekten silinir. İnternet bağlantısı olmadan da (dosya bir kez açıldıktan sonra sayfa önbelleğe alınmışsa) kullanılabilir.</span>
@@ -560,6 +560,7 @@ import {
   scanDicomFiles, scanNntFiles, readNntFrame, sniffNntImg, isIgnoredFile, sniffDicom, normalizeDicomFile, detectArch, computePanoramic, computeDetailedPanoramic, renderPanoramic
 } from "./pano.js?v=nested-1";
 import {isZipFile, extractZip} from "./zip.js?v=nested-1";
+import {isRarFile, extractRar} from "./rar.js?v=1";
 import {packVolumeLayers, previewFromVolume, createVolumeViewer} from "./volume3d.js?v=1";
 
 // ---------- DOM refs ----------
@@ -802,8 +803,9 @@ async function loadFiles(fileList){
   const picked = Array.from(fileList);
   panoDetailToken++;
   volumeViewer?.clear();
-  const zips = picked.filter(isZipFile);
-  let files = picked.filter(f => !isZipFile(f) && !isIgnoredFile(f));
+  const isArchive = f => isZipFile(f) || isRarFile(f);
+  const zips = picked.filter(isArchive);
+  let files = picked.filter(f => !isArchive(f) && !isIgnoredFile(f));
   if (files.length === 0 && zips.length === 0) {
     showError('Seçilenler arasında görüntü dosyası bulunamadı.');
     return;
@@ -817,10 +819,11 @@ async function loadFiles(fileList){
   let zipFailed = false;
   let nntViewerArchive = false;
   for (const zip of zips) {
-    setLoading(true, 'Zip açılıyor…');
+    const rar = isRarFile(zip);
+    setLoading(true, rar ? 'RAR açılıyor…' : 'Zip açılıyor…');
     try {
-      const inner = await extractZip(zip, (i, n, info) => {
-        if (token === loadToken) setLoading(true, `${info?.depth ? 'İç ZIP açılıyor' : 'ZIP açılıyor'}… ${i}/${n}`);
+      const inner = await (rar ? extractRar : extractZip)(zip, (i, n, info) => {
+        if (token === loadToken) setLoading(true, `${rar ? 'RAR açılıyor' : info?.depth ? 'İç ZIP açılıyor' : 'ZIP açılıyor'}… ${i}/${n}`);
       }, {
         skipName: (name) => isIgnoredFile({name}),
         sniff: (head) => sniffDicom(head) !== null || sniffNntImg(head),
@@ -832,7 +835,9 @@ async function loadFiles(fileList){
       console.error('zip error', err);
       zipFailed = true;
       if (token === loadToken) {
-        showError(/mobile memory limit/.test(err.message)
+        showError(rar && /RangeError|memory|allocation/i.test(String(err?.name) + ' ' + err?.message)
+          ? 'Bu RAR arşivi telefon belleğine sığmıyor. Bilgisayarda açın veya arşivi ZIP olarak gönderin.'
+          : /mobile memory limit/.test(err.message)
           ? 'Bu sıkıştırılmış tomografi telefon belleğine sığmıyor. Bilgisayarda açın veya daha küçük bir DICOM serisi seçin.'
           : /nested archive limit/.test(err.message)
             ? 'Bu pakette çok fazla iç içe arşiv var. Görüntülerin bulunduğu CT veya DICOM ZIP’ini doğrudan seçin.'
@@ -850,7 +855,7 @@ async function loadFiles(fileList){
       if (nntViewerArchive) {
         showError('Bu NNTViewer paketinin görüntü biçimi desteklenen kesitlerle eşleşmedi. Çekim merkezinden DICOM dışa aktarımı isteyin.', 12000);
       } else {
-        showError('Zip içinde desteklenen görüntü dosyası bulunamadı.');
+        showError('Arşiv içinde desteklenen görüntü dosyası bulunamadı.');
       }
     }
     return;
