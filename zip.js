@@ -189,13 +189,14 @@ async function extractZipLayer(zip, onProgress, options, depth, prefix, budget){
     !/[\\/]$/.test(en.name) && !/(^|[\\/])__MACOSX[\\/]/.test(en.name));
   const nntViewer = entries.some(en => /(?:^|[\\/])nntviewer\.exe$/i.test(en.name) ||
     /\.a\d{3,4}$/i.test(en.name));
-  options.onArchiveInfo?.({nntViewer});
+  const galileos = entries.some(en => /\.gwg$/i.test(en.name) || /_vol_\d+_\d{3,4}$/.test(en.name));
+  options.onArchiveInfo?.({nntViewer, galileos});
   const inflated = entries.reduce((sum, en) => sum +
     (en.method === 8 && !(options.skipName && options.skipName(en.name.split('/').pop())) ? en.size : 0), 0);
-  const lazyDeflate = nntViewer || inflated > (options.maxInflatedBytes || 128 * 1024 * 1024);
+  const lazyDeflate = nntViewer || galileos || inflated > (options.maxInflatedBytes || 128 * 1024 * 1024);
   const stored = entries.reduce((sum, en) => sum +
     (en.method === 0 && !(options.skipName && options.skipName(en.name.split('/').pop())) ? en.size : 0), 0);
-  const lazyStored = nntViewer || stored > (options.maxInflatedBytes || 128 * 1024 * 1024);
+  const lazyStored = nntViewer || galileos || stored > (options.maxInflatedBytes || 128 * 1024 * 1024);
 
   const out = [];
   for (let i = 0; i < entries.length; i++) {
@@ -231,7 +232,7 @@ async function extractZipLayer(zip, onProgress, options, depth, prefix, budget){
     const relativePath = prefix + path;
     let blob;
     if (en.method === 0) {
-      if (options.sniff && !options.sniff(new Uint8Array(await raw.slice(0, 132).arrayBuffer()))) continue;
+      if (options.sniff && !options.sniff(new Uint8Array(await raw.slice(0, 132).arrayBuffer()), base)) continue;
       if (lazyStored) {
         // On mobile WebKit, wrapping every slice in a File can retain the
         // entire multi-gigabyte archive. Keep only archive offsets instead.
@@ -249,7 +250,7 @@ async function extractZipLayer(zip, onProgress, options, depth, prefix, budget){
     } else if (en.method === 8) {
       if (typeof DecompressionStream === 'undefined') throw new Error('zip: no DecompressionStream');
       const head = await inflateHead(raw, 132);
-      if (options.sniff && !options.sniff(head)) continue;
+      if (options.sniff && !options.sniff(head, base)) continue;
       // Vendor archives also contain giant .vol/.pak companions. Sniff first;
       // retained DICOM entries can then be read by range under the buffer limit.
       if (lazyDeflate) {

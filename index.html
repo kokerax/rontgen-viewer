@@ -403,7 +403,7 @@
         <button class="btn primary" id="pickFileBtn">📂 Dosya Seç</button>
         <button class="btn" id="pickFolderBtn">🗂️ Klasör Seç</button>
       </div>
-      <div class="formats">Desteklenen: .dcm, .dicom, uzantısız DICOM, NewTom NNTViewer kesitleri, klasörler, .zip ve .rar arşivleri</div>
+      <div class="formats">Desteklenen: .dcm, .dicom, uzantısız DICOM, NewTom NNTViewer ve GALILEOS kesitleri, klasörler, .zip ve .rar arşivleri</div>
       <div class="hint">🦷 <b>3D dental tomografi (CBCT)</b> geldiyse dosyaları tek tek değil, <b>klasörün tamamını</b> seçin ya da sürükleyin; panoramik görüntü otomatik oluşturulur. WeTransfer'den ya da WhatsApp'tan gelen <b>.zip</b> veya <b>.rar</b> dosyasını da açmadan doğrudan seçebilirsiniz.</div>
       <div class="privacy-note">
         <span class="emoji">🔒</span>
@@ -557,10 +557,11 @@ import {
   App, AppOptions, ViewConfig, ToolConfig, Index, getDwvVersion
 } from "dwv";
 import {
-  scanDicomFiles, scanNntFiles, readNntFrame, sniffNntImg, isIgnoredFile, sniffDicom, normalizeDicomFile, detectArch, computePanoramic, computeDetailedPanoramic, renderPanoramic
-} from "./pano.js?v=nested-1";
-import {isZipFile, extractZip} from "./zip.js?v=nested-1";
-import {isRarFile, extractRar} from "./rar.js?v=1";
+  scanDicomFiles, scanNntFiles, scanGalileosFiles, readStackFrame, sniffNntImg, isIgnoredFile, sniffDicom, normalizeDicomFile, detectArch, computePanoramic, computeDetailedPanoramic, renderPanoramic
+} from "./pano.js?v=galileos-1";
+import {sniffGzip, isGalileosName, galileosSliceInfo} from "./galileos.js?v=1";
+import {isZipFile, extractZip} from "./zip.js?v=galileos-1";
+import {isRarFile, extractRar} from "./rar.js?v=galileos-1";
 import {packVolumeLayers, previewFromVolume, createVolumeViewer} from "./volume3d.js?v=1";
 
 // ---------- DOM refs ----------
@@ -799,6 +800,8 @@ let loadToken = 0;
 const mobileDevice = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) ||
   (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 
+const GALILEOS_HELP = 'Bu GALILEOS paketinin kesitleri okunamadı. Çekim merkezinden DICOM dışa aktarımı isteyin (GALILEOS: Image → Export → Volume DICOM).';
+
 async function loadFiles(fileList){
   const picked = Array.from(fileList);
   panoDetailToken++;
@@ -818,6 +821,7 @@ async function loadFiles(fileList){
   enterViewer();
   let zipFailed = false;
   let nntViewerArchive = false;
+  let galileosArchive = false;
   for (const zip of zips) {
     const rar = isRarFile(zip);
     setLoading(true, rar ? 'RAR açılıyor…' : 'Zip açılıyor…');
@@ -826,8 +830,8 @@ async function loadFiles(fileList){
         if (token === loadToken) setLoading(true, `${rar ? 'RAR açılıyor' : info?.depth ? 'İç ZIP açılıyor' : 'ZIP açılıyor'}… ${i}/${n}`);
       }, {
         skipName: (name) => isIgnoredFile({name}),
-        sniff: (head) => sniffDicom(head) !== null || sniffNntImg(head),
-        onArchiveInfo: info => { nntViewerArchive ||= info.nntViewer; },
+        sniff: (head, name) => sniffDicom(head) !== null || sniffNntImg(head) || (isGalileosName(name || '') && sniffGzip(head)),
+        onArchiveInfo: info => { nntViewerArchive ||= info.nntViewer; galileosArchive ||= info.galileos; },
         maxInflatedBytes: mobileDevice ? 180 * 1024 * 1024 : 0
       });
       files = files.concat(inner.filter(f => !isIgnoredFile(f)));
@@ -852,7 +856,9 @@ async function loadFiles(fileList){
     setLoading(false);
     backToDropzone();
     if (!zipFailed) {
-      if (nntViewerArchive) {
+      if (galileosArchive) {
+        showError(GALILEOS_HELP, 12000);
+      } else if (nntViewerArchive) {
         showError('Bu NNTViewer paketinin görüntü biçimi desteklenen kesitlerle eşleşmedi. Çekim merkezinden DICOM dışa aktarımı isteyin.', 12000);
       } else {
         showError('Arşiv içinde desteklenen görüntü dosyası bulunamadı.');
@@ -862,7 +868,10 @@ async function loadFiles(fileList){
   }
   setLoading(true, 'Dosyalar inceleniyor…');
   const nntFiles = files.filter(f => /\.a\d{3,4}$/i.test(f.name));
-  const dicomCandidates = files.filter(f => !/\.a\d{3,4}$/i.test(f.name));
+  // Only treat *_vol_N names as GALILEOS once a real slice stack is present.
+  const galileosStack = files.filter(f => galileosSliceInfo(f.name)).length >= 40;
+  const galileosFiles = galileosStack ? files.filter(f => isGalileosName(f.name)) : [];
+  const dicomCandidates = files.filter(f => !/\.a\d{3,4}$/i.test(f.name) && !(galileosStack && isGalileosName(f.name)));
   let result;
   try {
     result = dicomCandidates.length ? await scanDicomFiles(dicomCandidates, (i, n) => {
@@ -873,6 +882,11 @@ async function loadFiles(fileList){
         if (token === loadToken) setLoading(true, `NNT kesitleri hazırlanıyor… ${i}/${n}`);
       }, {mobile: mobileDevice});
     }
+    if (!result.series.length && galileosFiles.length >= 40) {
+      result = await scanGalileosFiles(galileosFiles, (i, n) => {
+        if (token === loadToken) setLoading(true, `GALILEOS kesitleri hazırlanıyor… ${i}/${n}`);
+      }, {mobile: mobileDevice});
+    }
   } catch (err) {
     console.error('scan error', err);
     result = {series: []};
@@ -880,6 +894,11 @@ async function loadFiles(fileList){
   if (token !== loadToken) return;
   if (result.series.length === 0) {
     setLoading(false);
+    if (galileosArchive || galileosFiles.length >= 40) {
+      backToDropzone();
+      showError(GALILEOS_HELP, 12000);
+      return;
+    }
     if (nntViewerArchive || nntFiles.length >= 40) {
       backToDropzone();
       showError('Bu NNTViewer paketinin kesitleri okunamadı. Çekim merkezinden DICOM dışa aktarımı isteyin.', 12000);
@@ -1013,7 +1032,7 @@ async function loadNntSlice(index){
   sliceNum.textContent = `${index + 1} / ${series.files.length}`;
   setLoading(true, `Kesit açılıyor… ${index + 1}/${series.files.length}`);
   try {
-    const frame = await readNntFrame(series.files[index]);
+    const frame = await readStackFrame(series.files[index], series.galileos);
     if (token !== mobileSliceToken || currentSeries !== series || currentMode !== 'slices') return;
     const hist = new Uint32Array(16384);
     let count = 0;
@@ -1041,7 +1060,7 @@ async function loadNntSlice(index){
   } catch (err) {
     if (token !== mobileSliceToken) return;
     setLoading(false);
-    showError('Bu NNT kesiti açılamadı. Yanındaki kesiti deneyin.');
+    showError('Bu kesit açılamadı. Yanındaki kesiti deneyin.');
   }
 }
 

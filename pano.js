@@ -4,10 +4,11 @@
 // Everything runs locally in the browser tab.
 
 import {DicomParser} from "dwv";
+import {galileosSliceInfo, isGalileosHeaderName, readGalileosHeader, readGalileosFrame} from "./galileos.js?v=1";
 
 // files that are never DICOM and are shipped next to CBCT exports
 // (Windows viewer, XML context files, macOS metadata)
-const IGNORED_NAME = /(^\.|\.(exe|dll|xml|txt|ini|htm|html|js|css|pdf|jpg|jpeg|png|bmp|inf|ico|json|log|db|zip|npj|epf|qss)$)/i;
+const IGNORED_NAME = /(^\.|\.(exe|dll|xml|txt|ini|htm|html|js|css|pdf|jpg|jpeg|png|bmp|inf|ico|json|log|db|zip|npj|epf|qss|qm|gwg|msi|cab|manifest)$)/i;
 
 // transfer syntaxes whose pixel data we can read directly
 const NATIVE_TS = new Set([
@@ -95,6 +96,65 @@ export async function scanNntFiles(files, onProgress, options = {}){
   delete series.overviewCount;
   if (!series.volume) throw new Error('invalid NNT volume');
   return {series: [series], skipped: files.length - numbered.length};
+}
+
+// Reads one axial slice of an NNT or GALILEOS stack. `info` is the GALILEOS
+// volume description (absent for NNT frames).
+export function readStackFrame(file, info){
+  return info ? readGalileosFrame(file, info) : readNntFrame(file);
+}
+
+// GALILEOS packages: one gzip file per axial slice plus a gzip XML header.
+// Returns one series per volume (normally a single "Main volume").
+export async function scanGalileosFiles(files, onProgress, options = {}){
+  const groups = new Map();
+  const headers = new Map();
+  for (const file of files) {
+    const slice = galileosSliceInfo(file.name);
+    if (slice) {
+      if (!groups.has(slice.volume)) groups.set(slice.volume, []);
+      groups.get(slice.volume).push({file, index: slice.index});
+    } else if (isGalileosHeaderName(file.name)) {
+      headers.set(file.name, file);
+    }
+  }
+  const series = [];
+  for (const [volume, entries] of groups) {
+    entries.sort((a, b) => a.index - b.index);
+    const header = headers.get(volume);
+    if (!header || entries.length < MIN_VOLUME_SLICES) continue;
+    const info = await readGalileosHeader(header);
+    if (entries.length !== info.count || entries.some((entry, i) => entry.index !== i)) {
+      throw new Error('galileos: slice count does not match header');
+    }
+    const s = {uid: 'galileos-' + volume, description: 'GALILEOS (Dentsply Sirona)', modality: 'CBCT', folder: '',
+      format: 'nnt', galileos: info, files: entries.map(entry => entry.file), overview: null, overviewCount: 0};
+    const slices = [];
+    const f = Math.max(1, Math.ceil(info.rows / (options.mobile ? 160 : 256)));
+    for (let i = 0; i < entries.length; i++) {
+      const frame = await readGalileosFrame(entries[i].file, info);
+      const ds = downsampleFrame(frame.pixels, frame.rows, frame.cols, f, 1, 0, !!options.mobile);
+      updateOverview(s, ds, [1, 0, 0, 0, 1, 0], info.spacing, f);
+      // Slice 000 is the top of the head: anatomical z grows against file order.
+      const z = (entries.length - 1 - i) * info.spacing[2];
+      slices.push({ipp: [0, 0, z], iop: [1, 0, 0, 0, 1, 0], f,
+        rowSpacing: info.spacing[1], colSpacing: info.spacing[0],
+        data: ds.data, width: ds.width, height: ds.height,
+        source: {kind: 'galileos', file: entries[i].file, info, rows: info.rows, cols: info.cols, f,
+          rowSpacing: info.spacing[1], colSpacing: info.spacing[0], slope: 1, intercept: 0,
+          positionZ: z, transferSyntax: 'galileos'}});
+      if (i % (options.mobile ? 4 : 12) === 0 || i === entries.length - 1) {
+        onProgress?.(i + 1, entries.length);
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+    }
+    s.overview = finishOverview(s.overview, s.overviewCount);
+    s.volume = buildVolume(slices);
+    delete s.overviewCount;
+    if (!s.volume) throw new Error('invalid GALILEOS volume');
+    series.push(s);
+  }
+  return {series, skipped: 0};
 }
 
 export function isIgnoredFile(file){
@@ -876,6 +936,8 @@ export async function computeDetailedPanoramic(vol, arch,
     let pixels;
     if (source.kind === 'nnt') {
       pixels = (await readNntFrame(source.file)).pixels;
+    } else if (source.kind === 'galileos') {
+      pixels = (await readGalileosFrame(source.file, source.info)).pixels;
     } else {
       const parser = new DicomParser();
       parser.parse(await source.file.arrayBuffer());
