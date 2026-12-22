@@ -166,6 +166,7 @@ const VRS = new Set(['AE', 'AS', 'AT', 'CS', 'DA', 'DS', 'DT', 'FD', 'FL', 'IS',
   'UC', 'UI', 'UL', 'UN', 'UR', 'US', 'UT', 'UV']);
 
 const IMPLICIT_LE = '1.2.840.10008.1.2';
+const EXPLICIT_LE = '1.2.840.10008.1.2.1';
 
 // Part 10 file meta header (preamble, DICM, group 0002) declaring the
 // given transfer syntax, in explicit VR little endian.
@@ -242,9 +243,9 @@ function dicomElement(tag, vr, value){
   return out;
 }
 
-// Large Enhanced CT exports can hold hundreds of JPEG Lossless frames in
-// one file. Expose standard single-frame DICOM views without holding the
-// complete compressed file or all decoded frames in RAM.
+// Large Enhanced CT exports can hold hundreds of frames (raw or JPEG
+// Lossless) in one file. Expose standard single-frame DICOM views without
+// holding the complete file or all decoded frames in RAM.
 async function splitMultiframeDicom(file){
   let prefix, pixel;
   for (let limit = 65536; limit <= 4 * 1024 * 1024; limit *= 2) {
@@ -252,12 +253,17 @@ async function splitMultiframeDicom(file){
     pixel = pixelHeaderOffset(prefix);
     if (pixel || prefix.length === file.size) break;
   }
-  if (!pixel || pixel.size !== 0xffffffff) return null;
+  if (!pixel) return null;
+  // Undefined length = compressed fragments; otherwise frames are stored raw.
+  const encapsulated = pixel.size === 0xffffffff;
   const parser = new DicomParser();
-  parser.parse(joinBytes([prefix.subarray(0, pixel.offset), ENCAPSULATED_PIXEL, EMPTY_ITEM, SEQUENCE_END]).buffer);
+  parser.parse(joinBytes(encapsulated
+    ? [prefix.subarray(0, pixel.offset), ENCAPSULATED_PIXEL, EMPTY_ITEM, SEQUENCE_END]
+    : [prefix.subarray(0, pixel.offset)]).buffer);
   const elements = parser.getDicomElements();
   const frames = Number(first(elements, '00280008') || 1);
-  if (str(elements, '00020010') !== JPEG_LOSSLESS_TS || frames < 2 || frames > 5000) return null;
+  const transferSyntax = str(elements, '00020010');
+  if (transferSyntax !== (encapsulated ? JPEG_LOSSLESS_TS : EXPLICIT_LE) || frames < 2 || frames > 5000) return null;
   const rows = Number(first(elements, '00280010')), cols = Number(first(elements, '00280011'));
   if (!rows || !cols || rows * cols > 4096 * 4096 || Number(first(elements, '00280002')) !== 1) return null;
   const perFrame = elements['52009230']?.value;
@@ -265,13 +271,21 @@ async function splitMultiframeDicom(file){
   const nested = (frame, sequence, tag) => frame?.[sequence]?.value?.[0]?.[tag]?.value ||
     shared?.[sequence]?.value?.[0]?.[tag]?.value || elements[tag]?.value;
   const dataStart = pixel.offset + pixel.head;
-  const tableHead = new DataView(await file.slice(dataStart, dataStart + 8).arrayBuffer());
-  if (tableHead.getUint32(0, true) !== 0xe000fffe || tableHead.getUint32(4, true) !== frames * 4) return null;
-  const table = new DataView(await file.slice(dataStart + 8, dataStart + 8 + frames * 4).arrayBuffer());
-  const fragmentsStart = dataStart + 8 + frames * 4;
-  const offsets = Array.from({length: frames}, (_, i) => table.getUint32(i * 4, true));
-  if (offsets[0] !== 0 || offsets.some((offset, i) => fragmentsStart + offset + 8 > file.size ||
-      (i && offset <= offsets[i - 1]))) return null;
+  let fragmentsStart = 0, offsets = null, frameBytes = 0;
+  if (encapsulated) {
+    const tableHead = new DataView(await file.slice(dataStart, dataStart + 8).arrayBuffer());
+    if (tableHead.getUint32(0, true) !== 0xe000fffe || tableHead.getUint32(4, true) !== frames * 4) return null;
+    const table = new DataView(await file.slice(dataStart + 8, dataStart + 8 + frames * 4).arrayBuffer());
+    fragmentsStart = dataStart + 8 + frames * 4;
+    offsets = Array.from({length: frames}, (_, i) => table.getUint32(i * 4, true));
+    if (offsets[0] !== 0 || offsets.some((offset, i) => fragmentsStart + offset + 8 > file.size ||
+        (i && offset <= offsets[i - 1]))) return null;
+  } else {
+    const bits = Number(first(elements, '00280100'));
+    if (bits !== 8 && bits !== 16) return null;
+    frameBytes = rows * cols * bits / 8;
+    if (frameBytes % 2 || pixel.size < frameBytes * frames || dataStart + pixel.size > file.size) return null;
+  }
   const seriesUid = str(elements, '0020000E') || '2.25.' + BigInt('0x' + crypto.randomUUID().replaceAll('-', '')).toString();
   const instanceBase = '2.25.' + BigInt('0x' + crypto.randomUUID().replaceAll('-', '')).toString();
   const out = [];
@@ -295,27 +309,37 @@ async function splitMultiframeDicom(file){
       ['00281052','DS',nested(frame, '00289145', '00281052')?.[0] || 0],
       ['00281053','DS',nested(frame, '00289145', '00281053')?.[0] || 1]
     ];
+    const name = `frame-${String(i + 1).padStart(5, '0')}.dcm`;
+    const view = (size, header, arrayBuffer) => ({name, relativePath: file.relativePath || file.name,
+      streamSource: file, streamIndex: i, size, arrayBuffer,
+      slice(start = 0, end = this.size) {
+        if (end <= header.length) return new Blob([header.subarray(start, end)]);
+        return {arrayBuffer: async () => (await arrayBuffer()).slice(start, end)};
+      }});
+    if (!encapsulated) {
+      const pixelHead = new Uint8Array([224,127,16,0,79,87,0,0,0,0,0,0]);
+      new DataView(pixelHead.buffer).setUint32(8, frameBytes, true);
+      const header = joinBytes([...buildFileMeta(EXPLICIT_LE), ...tags.map(tag => dicomElement(...tag)), pixelHead]);
+      const start = dataStart + i * frameBytes;
+      out.push(view(header.length + frameBytes, header, async () =>
+        joinBytes([header, new Uint8Array(await file.slice(start, start + frameBytes).arrayBuffer())]).buffer));
+      continue;
+    }
     const header = joinBytes([...buildFileMeta(JPEG_LOSSLESS_TS), ...tags.map(tag => dicomElement(...tag)), ENCAPSULATED_PIXEL, EMPTY_ITEM]);
     const start = fragmentsStart + offsets[i];
     const boundary = i + 1 < frames ? fragmentsStart + offsets[i + 1] : file.size - 8;
     const arrayBuffer = async () => {
       const item = new Uint8Array(await file.slice(start, start + 8).arrayBuffer());
-      const view = new DataView(item.buffer);
-      const length = view.getUint32(4, true);
-      if (view.getUint32(0, true) !== 0xe000fffe || length < 2 || length > 32 * 1024 * 1024 || start + 8 + length !== boundary) {
+      const itemView = new DataView(item.buffer);
+      const length = itemView.getUint32(4, true);
+      if (itemView.getUint32(0, true) !== 0xe000fffe || length < 2 || length > 32 * 1024 * 1024 || start + 8 + length !== boundary) {
         throw new Error('unsupported multiframe fragment layout');
       }
       const image = new Uint8Array(await file.slice(start + 8, boundary).arrayBuffer());
       if (image[0] !== 0xff || image[1] !== 0xd8) throw new Error('invalid multiframe JPEG');
       return joinBytes([header, item, image, SEQUENCE_END]).buffer;
     };
-    out.push({name: `frame-${String(i + 1).padStart(5, '0')}.dcm`, relativePath: file.relativePath || file.name,
-      streamSource: file, streamIndex: i,
-      size: header.length + boundary - start + SEQUENCE_END.length, arrayBuffer,
-      slice(start = 0, end = this.size) {
-        if (end <= header.length) return new Blob([header.subarray(start, end)]);
-        return {arrayBuffer: async () => (await arrayBuffer()).slice(start, end)};
-      }});
+    out.push(view(header.length + boundary - start + SEQUENCE_END.length, header, arrayBuffer));
   }
   return out;
 }
